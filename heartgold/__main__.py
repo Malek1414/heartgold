@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse, pathlib, re, sys
 
-from .core import SPEED_WORDS, Run, SpeedRun
+from .core import Run, SpeedRun
 
 
 def main():
@@ -25,6 +25,7 @@ def main():
     r.add_argument("--also", action="append", default=[], help="metric mode: further keys (tie-break; must not drop on held-out)")
     r.add_argument("--protect", action="append", default=[], help="metric mode: files restored before every score (the metric code)")
     r.add_argument("--rounds", type=int, default=3)
+    r.add_argument("--mode", choices=["speed", "bug", "spec"], help="skip the goal compiler and use this mode")
     a = ap.parse_args()
     goal = a.goal or (pathlib.Path(a.repo) / a.goal_file).read_text() if a.goal_file else a.goal
     if not goal:
@@ -37,11 +38,24 @@ def main():
                        budget=a.budget_usd, candidates=a.candidates, diff_rounds=a.diff_rounds, test_cmd=a.test_cmd,
                        bench_cmd=a.bench_cmd, time_limit=a.time_limit).run()
         sys.exit(0 if ok else 1)
+    from .bug import BugRun
+    from .goal import compile_goal, keyword_mode
     from .lang import detect
-    lang = detect(pathlib.Path(a.repo))
-    has_bench = bool(a.bench_cmd) or any((pathlib.Path(a.repo) / b).exists() for b in lang.bench_files)
-    cls = SpeedRun if (SPEED_WORDS.search(goal) and has_bench
-                       and re.search(r"(only goal|as fast as possible)", goal, re.I)) else Run
+    repo = pathlib.Path(a.repo).resolve()
+    lang = detect(repo)
+    has_bench = bool(a.bench_cmd) or any((repo / b).exists() for b in lang.bench_files)
+    if a.mode:
+        route = {"mode": a.mode, "target": None, "why": "--mode"}
+    else:
+        files = [p for p in sorted(repo.rglob("*")) if p.is_file() and p.suffix in lang.exts
+                 and not {".git", "node_modules", ".venv", "venv", "target", ".heartgold"} & set(p.relative_to(repo).parts)]
+        excerpt = "\n".join(f"--- {p.relative_to(repo)}\n{p.read_text(errors='replace')[:3000]}" for p in files[:12])
+        route = compile_goal(goal, excerpt, str(repo), a.model, min(0.1, a.budget_usd * 0.03))
+    print(f"[heartgold] mode={route['mode']} target={route.get('target')} bench={'yes' if has_bench else 'auto'} "
+          f"({route.get('why')})", flush=True)
+    if route.get("target") and route["target"] not in goal:
+        goal = f"{goal.rstrip()}\n\n(Focus: {route['target']}.)"
+    cls = {"speed": SpeedRun, "bug": BugRun, "spec": Run}[route["mode"]]
     ok = cls(a.repo, goal, a.model, a.budget_usd, a.candidates, a.diff_rounds, a.test_cmd, a.bench_cmd, a.time_limit).run()
     sys.exit(0 if ok else 1)
 

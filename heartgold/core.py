@@ -17,6 +17,8 @@ SPEC_TEST = "tests/test_heartgold_spec.py"
 DIFF_TEST = "tests/test_heartgold_diff.py"
 ADV_TEST = "tests/test_heartgold_adversarial.py"
 SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".heartgold", ".claude"}
+HARNESS = re.compile(r"(^|/)(conftest\.py|pytest\.ini|tox\.ini|\.rspec|phpunit\.xml(\.dist)?|"
+                     r"(jest|vitest|karma)\.config\.[cm]?[jt]s|\.mocharc\.[a-z]+)$")
 STYLES = [
     "Make the smallest correct change to the existing code.",
     "Do a clean, well-structured rewrite of the affected code if that is more robust.",
@@ -48,6 +50,7 @@ class Run:
         self.t0 = time.time()
         self.time_limit = time_limit
         self.fix_stalled = False
+        self.must_pass_spec = False  # bug mode: the reproduction tests must pass before anything is kept
 
     # ---------- bookkeeping
     def log(self, event, **kw):
@@ -79,11 +82,22 @@ class Run:
         # every test command below is built from the language's rules, with the test command in use
         self.lang = L.Lang(**{**self.lang.__dict__, "test_cmd": self.test_cmd})
         self.spec_test, self.diff_test, self.adv_test = (self.lang.path_of(k) for k in L.KINDS)
+        root_bench = None
         if self.bench_cmd is None:
             for b in self.lang.bench_files:
                 if (self.repo / b).exists():
                     self.bench_cmd = self.lang.bench_cmd.format(file=b)
                     break
+            else:
+                # No benchmark in the project's own language, but a hand-written bench.py at the repo
+                # root is the author's own measure - prefer it even when the project is not Python
+                # (Python is always available and they wrote it to drive their project) instead of
+                # asking an agent to write one. An LLM-written benchmark is non-deterministic and, when
+                # it fails to run, leaves no baseline (bench None) and the run cannot be scored. This is
+                # the same root bench.py that mode-selection keys on (see __main__.has_bench).
+                if (self.repo / "bench.py").exists():
+                    root_bench = "bench.py"
+                    self.bench_cmd = f"{sys.executable} bench.py"
         exts = set(self.lang.exts) | {".md", ".toml", ".json", ".yaml", ".yml", ".txt", ".cfg", ".mod", ".xml", ".gradle", ".cmake"}
         files = [p for p in sorted(self.repo.rglob("*")) if p.is_file()
                  and not (set(p.relative_to(self.repo).parts) & SKIP_DIRS)
@@ -94,6 +108,14 @@ class Run:
         self.orig_tests = [r for r in rel if self.lang.is_test_file(r) and pathlib.Path(r).suffix in self.lang.exts and r not in ours]
         self.py_modules = [r for r in rel if pathlib.Path(r).suffix in self.lang.exts and r not in self.orig_tests
                            and r not in self.lang.bench_files]
+        # the harness around the tests and benchmarks: restored before every score, like the tests themselves, so a
+        # candidate cannot skip tests (conftest, runner config) or make a benchmark do less work
+        every = [str(q.relative_to(self.repo)) for q in self.repo.rglob("*")
+                 if q.is_file() and not (set(q.relative_to(self.repo).parts) & SKIP_DIRS)]
+        self.harness = sorted(set(r for r in every if r in self.lang.bench_files or HARNESS.search(r))
+                              | ({root_bench} if root_bench else set()))
+        self.bench_src = root_bench or next((b for b in self.lang.bench_files if (self.repo / b).exists()), "the benchmark")
+        self.base_passed = None
         chunks, total = [], 0
         for p in files:
             txt = p.read_text(errors="replace")
@@ -136,10 +158,23 @@ class Run:
     def gate(self, wt):
         """Score a worktree. Original tests are restored first, so editing them cannot buy a pass."""
         wt = pathlib.Path(wt)
-        if self.orig_tests:
-            sh(f"git checkout {self.base} -- " + " ".join(map(shlex.quote, self.orig_tests)), wt)
+        keep = self.orig_tests + getattr(self, "harness", [])
+        if keep and wt != self.repo:
+            touched = sh(f"git diff --name-only {self.base} -- " + " ".join(map(shlex.quote, keep)), wt)[1].split()
+            if touched:
+                # an attempt edited tests or the harness: reverted below, but logged - the strongest sign of an agent
+                # gaming its checks (ImpossibleBench), and worth seeing in the ledger
+                self.log("tamper", worktree=str(wt), files=touched[:10])
+        if keep:
+            sh(f"git checkout {self.base} -- " + " ".join(map(shlex.quote, keep)), wt)
         empty = dict(ok=True, passed=0, failed=0, failing=[], tail="")
         orig = self.tests(wt, cmd=self.lang.run_orig(self.orig_tests)) if self.orig_tests else empty
+        if self.base_passed is None:
+            self.base_passed = orig["passed"]  # the first gate is always the unchanged repo
+        elif orig["passed"] < self.base_passed:
+            # fewer tests ran than on the original code: tests were skipped, deselected or broken at collection
+            orig = dict(orig, ok=False, failing=orig["failing"] + [f"(only {orig['passed']} of the original "
+                                                                 f"{self.base_passed} tests passed)"])
         res = {"orig": orig}
         for k, f in (("spec", self.spec_test), ("diff", self.diff_test), ("adv", self.adv_test)):
             res[k] = self.tests(wt, cmd=self.lang.run_kind(k)) if (wt / f).exists() else dict(empty)
@@ -172,6 +207,14 @@ class Run:
         return sh("git rev-parse HEAD", wt)[1].strip()
 
     # ---------- phases
+    def define_done(self):
+        """Research the requirements and write heartgold's spec tests from them; returns the requirements."""
+        reqs, passages = research(self.goal, self.code, str(self.repo), self.model, self.budget, self.log)
+        (self.state / "requirements.json").write_text(json.dumps(reqs, indent=1))
+        fetch_specs(self.goal, passages, str(self.repo), self.model, self.slice(0.02), self.log, self.spec_dir)
+        self.write_spec_tests(reqs)
+        return reqs
+
     def write_spec_tests(self, reqs):
         wt = self.worktree("spec")
         claude(
@@ -427,10 +470,7 @@ class Run:
         self.detect()
         base = self.gate(self.repo)
         self.log("baseline", key=base["key"], bench=base["bench"])
-        reqs, passages = research(self.goal, self.code, str(self.repo), self.model, self.budget, self.log)
-        (self.state / "requirements.json").write_text(json.dumps(reqs, indent=1))
-        fetch_specs(self.goal, passages, str(self.repo), self.model, self.slice(0.02), self.log, self.spec_dir)
-        self.write_spec_tests(reqs)
+        reqs = self.define_done()
         perf_hint = ("Also make it fast: `" + self.bench_cmd + "` prints seconds (lower is better).") if self.bench_cmd else ""
         with ThreadPoolExecutor(self.n_cand) as ex:
             cands = list(ex.map(lambda i: self.implement(i, reqs, perf_hint), range(self.n_cand)))
@@ -452,7 +492,7 @@ class Run:
         if self.left() > self.budget * 0.06:
             g = self.optimize(wt, g)
         final = self.head(wt)
-        keep = g["orig"]["ok"] and g["key"][1] >= base["key"][1]
+        keep = g["orig"]["ok"] and g["key"][1] >= base["key"][1] and (g["spec"]["ok"] or not self.must_pass_spec)
         if keep:
             code, out = sh(f"git merge -q --ff-only {final}", self.repo)
             if code != 0:
@@ -532,7 +572,6 @@ def ideas_of(reply):
     return [d for d in data if isinstance(d, dict) and d.get("name")] if isinstance(data, list) else []
 
 
-SPEED_WORDS = re.compile(r"\b(fast|faster|speed|performance|latency|throughput|optimi[sz]e)\b", re.I)
 
 
 _MEASURE = threading.Lock()  # timings are only meaningful when nothing else is being timed at the same moment
@@ -541,7 +580,50 @@ _MEASURE = threading.Lock()  # timings are only meaningful when nothing else is 
 class SpeedRun(Run):
     def detect(self):
         super().detect()
+        if not self.bench_cmd:
+            self.auto_bench()
         self.focus_code()
+
+    def auto_bench(self):
+        """Most repos have no benchmark. Write one, kept in .heartgold where no attempt can edit it, from how the code
+        is really used: the inputs in its tests, README and call sites (Codeflash builds its benchmarks from traced
+        real calls for the same reason - synthetic inputs optimise the wrong path)."""
+        py = self.lang.name == "python"
+        slot = None if py else self.lang.bench_slot("_bench_repo")
+        if not py and not slot:
+            self.log("speed.no_bench", detail=f"no benchmark slot for {self.lang.name}; give --bench-cmd")
+            return
+        stored = self.state / ("bench_auto.py" if py else "bench_auto" + pathlib.Path(slot[0]).suffix)
+        wt = self.worktree("bench")
+        where = (f"Write it to EXACTLY {stored} (outside the repo on purpose). It runs as `{sys.executable} {stored}` "
+                 "with the repository root as the working directory, so start it with "
+                 "`import os, sys; sys.path.insert(0, os.getcwd())` before importing the code." if py else
+                 f"Write it to {slot[0]} in this repository; it runs as `{slot[1]}`.")
+        claude(
+            f"Goal:\n{self.goal}\n\nThis repository has no benchmark. Write one for the code the goal is about. {where}\n"
+            "Build its workload from how the code is REALLY used: inputs like the ones in the tests, the README and the "
+            "call sites, at the sizes real callers use, covering the whole range of every parameter (small and "
+            "large), with fixed random seeds. Time only the calls to the code (time.perf_counter or the language's "
+            "monotonic clock), repeat so the whole run takes about 0.5-2 s on the CURRENT code, and print ONLY the "
+            "total seconds as a plain number on the last line. Do not change any other file. Run it once to check.",
+            str(wt), self.model, self.slice(0.05))
+        if not py and (wt / slot[0]).exists():
+            shutil.copy(wt / slot[0], stored)
+        self.drop_worktree(wt)
+        if not stored.exists():
+            self.log("speed.no_bench", detail="the benchmark writer produced no file")
+            return
+        self.bench_src = str(stored)
+        if py:
+            self.bench_cmd = f"{sys.executable} {shlex.quote(str(stored))}"
+        else:
+            rel, cmd = slot
+            self.bench_cmd = (f"mkdir -p {shlex.quote(str(pathlib.Path(rel).parent))} && cp {shlex.quote(str(stored))} "
+                              f"{shlex.quote(rel)} && {cmd}; s=$?; rm -f {shlex.quote(rel)}; exit $s")
+        t = self.bench(self.repo)
+        self.log("speed.auto_bench", cmd=self.bench_cmd, seconds=t)
+        if t is None or t == float("inf"):
+            self.bench_cmd = None
 
     def focus_code(self, limit=24000):
         """Real repos are too big to show whole: profile the benchmark and show the agents only the files where
@@ -549,24 +631,11 @@ class SpeedRun(Run):
         cmd = self.bench_cmd or ""
         if not cmd.endswith(".py") or " " not in cmd:
             return
-        py, script = cmd.rsplit(" ", 1)
-        prof = self.state / "bench.prof"
-        code, _ = sh(f"{py} -m cProfile -o {shlex.quote(str(prof))} {shlex.quote(script)}", self.repo, 600)
-        if code != 0 or not prof.exists():
+        script = cmd.rsplit(" ", 1)[1]
+        prof = self.profile(self.repo)
+        if not prof:
             return
-        import pstats
-        st = pstats.Stats(str(prof))
-        per_file, hot_funcs = {}, []
-        root = str(self.repo.resolve())
-        for (fname, line, func), (cc, nc, tt, ct, callers) in st.stats.items():
-            f = str(pathlib.Path(fname).resolve()) if fname and fname[0] not in "<~" else ""
-            if not f.startswith(root) or "/.venv/" in f or f.endswith(script):
-                continue
-            rel = f[len(root) + 1:]
-            per_file[rel] = per_file.get(rel, 0) + tt
-            hot_funcs.append((ct, f"{rel}:{line} {func}  cumulative {ct:.3f}s  own {tt:.3f}s  calls {nc}"))
-        if not per_file:
-            return
+        per_file, hot_funcs = prof
         hot_files = [f for f, _ in sorted(per_file.items(), key=lambda kv: -kv[1])][:6]
         files = sh("git ls-files", self.repo)[1].split()
         parts = ["## Where the benchmark spends its time (cProfile, top functions)",
@@ -581,6 +650,42 @@ class SpeedRun(Run):
                 used += len(txt)
         self.code = "\n".join(parts)
         self.log("speed.profile", hot_files=hot_files, chars=len(self.code))
+
+    def profile(self, cwd):
+        """cProfile the benchmark in `cwd`: ({file: own seconds}, [(cumulative, description)]), or None."""
+        cmd = self.bench_cmd or ""
+        if self.lang.name != "python" or not cmd.endswith(".py") or " " not in cmd:
+            return None
+        py, script = cmd.rsplit(" ", 1)
+        prof = self.state / "bench.prof"
+        prof.unlink(missing_ok=True)
+        code, _ = sh(f"{py} -m cProfile -o {shlex.quote(str(prof))} {shlex.quote(script)}", cwd, 600)
+        if code != 0 or not prof.exists():
+            return None
+        import pstats
+        st = pstats.Stats(str(prof))
+        per_file, hot_funcs = {}, []
+        root = str(pathlib.Path(cwd).resolve())
+        for (fname, line, func), (cc, nc, tt, ct, callers) in st.stats.items():
+            f = str(pathlib.Path(fname).resolve()) if fname and fname[0] not in "<~" else ""
+            if not f.startswith(root) or "/.venv/" in f or "/.heartgold/" in f or f.endswith(script):
+                continue
+            rel = f[len(root) + 1:]
+            per_file[rel] = per_file.get(rel, 0) + tt
+            hot_funcs.append((ct, f"{rel}:{line} {func}  cumulative {ct:.3f}s  own {tt:.3f}s  calls {nc}"))
+        return (per_file, hot_funcs) if per_file else None
+
+    def hotspots(self, ref):
+        """Where the time goes in the CURRENT best version. A win often moves the bottleneck, and agents tend to
+        stop at the first satisfying fix instead of the new dominant cost (SWE-fficiency, GSO failure analyses)."""
+        wt = self.worktree("prof", ref)
+        try:
+            prof = self.profile(wt)
+        finally:
+            self.drop_worktree(wt)
+        if not prof:
+            return ""
+        return "\n".join(h for _, h in sorted(prof[1], reverse=True)[:10])
 
     """Open-ended optimization: research algorithms, then rounds of parallel attempts from the current best.
     A change is kept only if (1) its outputs match the ORIGINAL code on hundreds of probe inputs, (2) all
@@ -647,13 +752,13 @@ class SpeedRun(Run):
 
         def make_alt():
             claude(
-                f"Goal:\n{self.goal}\n\nRead bench.py, then write EXACTLY {alt}: an independent benchmark of the same "
-                "public API on a DIFFERENT input distribution than bench.py (other sizes, alphabets/value ranges, worst "
+                f"Goal:\n{self.goal}\n\nRead {self.bench_src}, then write EXACTLY {alt}: an independent benchmark of the same "
+                f"public API on a DIFFERENT input distribution than {self.bench_src} (other sizes, alphabets/value ranges, worst "
                 "cases such as tiny alphabets or many duplicates) AND across the full range of every PARAMETER of the "
                 "API that the goal or signature allows (e.g. thresholds, limits, k, n: include the largest plausible "
-                "values, not only the ones bench.py uses). Import from src the way bench.py does (add the repo "
+                f"values, not only the ones {self.bench_src} uses). Import the code the way {self.bench_src} does (add the repo "
                 "root to sys.path), print only the elapsed seconds on the last line. Size it so it takes 0.5-4 s on the "
-                "CURRENT slow code: estimate from bench.py's timing, run it at most twice, then stop. Do not modify the repo.",
+                f"CURRENT slow code: estimate from {self.bench_src}'s timing, run it at most twice, then stop. Do not modify the repo.",
                 str(wt), self.model, self.slice(0.07), timeout=cap)
 
         with ThreadPoolExecutor(2) as ex:
@@ -766,11 +871,11 @@ class SpeedRun(Run):
         path = self.state / f"bench_adv{k}.py"
         wt = self.worktree("adv", ref)
         claude(
-            f"Goal:\n{self.goal}\n\nRead the current implementation in src/ and bench.py. Find the input class that is "
+            f"Goal:\n{self.goal}\n\nRead the current implementation and {self.bench_src}. Find the input class that is "
             "WORST-CASE for this specific algorithm (e.g. tiny alphabets / many repeated values / long equal runs for "
             "match-list algorithms, adversarial orderings, sizes that defeat its pruning, and the PARAMETER values - "
             "e.g. the largest threshold/k/limit the goal allows - where its cost grows fastest) while still valid input. Write "
-            f"EXACTLY {path}: a benchmark like bench.py on that worst-case input class, printing only the elapsed seconds "
+            f"EXACTLY {path}: a benchmark like {self.bench_src} on that worst-case input class, printing only the elapsed seconds "
             "on its last line. Size it so the ORIGINAL naive code (see `git show "
             f"{self.base}:<file>`) would take roughly 1-5 s. Run it at most twice, then stop. Do not modify the repo.",
             str(wt), self.model, self.slice(0.06), timeout=300, tools=["Read", "Grep", "Glob", "Bash", "Write"])
@@ -882,7 +987,7 @@ class SpeedRun(Run):
         wt = self.worktree("ideas", ref)
         tried = "\n".join(f"- {h}" for h in history)
         plan = claude(
-            f"Goal:\n{self.goal}\n\nThe current best implementation is in src/ (read it). Tried so far:\n{tried}\n\n"
+            f"Goal:\n{self.goal}\n\nThe current best implementation is in this repository (read it). Tried so far:\n{tried}\n\n"
             "Progress has stalled. Plan a research round to find bigger wins: 3 web search queries (full questions, "
             "e.g. fastest known algorithm / pure-Python tricks for exactly this) and 3 GitHub code-search queries "
             "(2-3 keywords or a function name, e.g. 'myers bitvector', 'def lcs'). Do not modify files. "
@@ -904,7 +1009,7 @@ class SpeedRun(Run):
             found += [p for ps in ex.map(github_code, gh) for p in ps][:6]
         self.log("speed.research_round", web=web, github=gh, sources=[p["url"] for p in found])
         src = "\n\n".join(f"[{k}] {p['url']}\n{p['text'][:3000]}" for k, p in enumerate(found))
-        ask = ("TASK: propose 3 NEW optimization strategies for the current code in src/ that could give a further "
+        ask = ("TASK: propose 3 NEW optimization strategies for the current code that could give a further "
                "LARGE speedup (grounded in the reference material where possible: give its [index] as source). "
                "Retrying a rejected idea is fine if you say what went wrong last time. Do not run or modify anything. "
                'Reply only with JSON: {"ideas": [{"name": "...", "how": "...", "expected_speedup": 10, "source": 0}]}')
@@ -927,38 +1032,66 @@ class SpeedRun(Run):
         self.log("speed.more_ideas", ideas=[i.get("name") for i in ideas])
         return ideas[:3]
 
-    def bench_prog(self, wt, stored, slot_name):
-        """Run an extra benchmark program kept in .heartgold (stored) from its slot in the worktree; best of 3."""
+    @staticmethod
+    def _sample(cmd, cwd, timeout):
+        """One timing run: the seconds a benchmark prints on its last line (inf if it fails)."""
+        code, out = sh(cmd, cwd, timeout)
+        try:
+            return float(out.strip().splitlines()[-1]) if code == 0 else float("inf")
+        except (ValueError, IndexError):
+            return float("inf")
+
+    def bench_prog(self, wt, stored, slot_name, reps=3, samples=False):
+        """Run an extra benchmark program kept in .heartgold (stored) from its slot in the worktree; best of `reps`."""
         rel, cmd = self.lang.bench_slot(slot_name)
         dest = pathlib.Path(wt) / rel
         existed = dest.parent.exists()
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(stored, dest)
         try:
-            best = None
-            for _ in range(3):
-                code, out = sh(cmd, wt, 180)
-                try:
-                    v = float(out.strip().splitlines()[-1]) if code == 0 else float("inf")
-                except (ValueError, IndexError):
-                    v = float("inf")
-                best = v if best is None else min(best, v)
-            return best
+            xs = [self._sample(cmd, wt, 180) for _ in range(reps)]
+            return xs if samples else min(xs)
         finally:
             dest.unlink(missing_ok=True)
             if not existed:
                 shutil.rmtree(dest.parent, ignore_errors=True)
 
-    def bench_file(self, wt, fname):
-        best = None
-        for _ in range(3):
-            code, out = sh(f"{sys.executable} {fname}", wt, 90)
-            try:
-                v = float(out.strip().splitlines()[-1]) if code == 0 else float("inf")
-            except (ValueError, IndexError):
-                v = float("inf")
-            best = v if best is None else min(best, v)
-        return best
+    def bench_file(self, wt, fname, reps=3, samples=False):
+        xs = [self._sample(f"{sys.executable} {fname}", wt, 90) for _ in range(reps)]
+        return xs if samples else min(xs)
+
+    def _one_sample(self, wt, which):
+        """One run of the repo's benchmark ("bench") or heartgold's independent one ("alt") in a worktree."""
+        if which == "bench":
+            return self._sample(self.bench_cmd, wt, 120)
+        if self.lang.name != "python":
+            return self.bench_prog(wt, self.state / "bench_alt", "_bench_alt", reps=1)
+        shutil.copy(self.state / "bench_alt.py", pathlib.Path(wt) / "_bench_alt.py")
+        try:
+            return self.bench_file(wt, "_bench_alt.py", reps=1)
+        finally:
+            (pathlib.Path(wt) / "_bench_alt.py").unlink(missing_ok=True)
+
+    def confirm(self, old_ref, new_wt, reps=7):
+        """Re-time old against new, interleaved, on the repo's and heartgold's own benchmark. Returns
+        {bench: (low, ratio, high)}: new time / old time with a bootstrap 95 % interval."""
+        from .stats import ratio_ci
+        which = [w for w, ok in (("bench", self.bench_cmd),
+                                 ("alt", (self.state / ("bench_alt.py" if self.lang.name == "python" else "bench_alt")).exists()))
+                 if ok]
+        old_wt = self.worktree("confirm", old_ref)
+        out = {}
+        try:
+            with _MEASURE:
+                for w in which:
+                    old, new = [], []
+                    for _ in range(reps):
+                        old.append(self._one_sample(old_wt, w))
+                        new.append(self._one_sample(new_wt, w))
+                    out[w] = tuple(round(x, 4) for x in ratio_ci(old, new))
+        finally:
+            self.drop_worktree(old_wt)
+        return out
 
     def measure(self, wt, expected):
         # parallel attempts may CODE at the same time, but they are measured one at a time: on heavy workloads two
@@ -989,14 +1122,21 @@ class SpeedRun(Run):
                 mismatches = [(x, e, g) for x, e, g in zip(exprs, expected, got)
                               if e != "!timeout" and not same_output(e, g)]
                 same = not mismatches
-        alt = None
+        failing = set(g["orig"].get("failing", []))
+        # judged relative to the original: tests that already fail on the unchanged code do not reject a candidate
+        tests_ok = g["orig"]["ok"] or (bool(failing) and failing <= getattr(self, "base_failing", set()))
+        alt, extra = None, {}
+        if not (tests_ok and same):
+            # evaluation cascade (AlphaEvolve): a wrong candidate is never kept, so skip its expensive benchmarks
+            return dict(ok=False, same=same, tests=tests_ok, bench=g["bench"], alt=alt, extra=extra,
+                        mismatches=mismatches[:15], failing=g["orig"].get("failing", [])[:10],
+                        tail=g["orig"].get("tail", "")[-1500:])
         if self.lang.name != "python" and (self.state / "bench_alt").exists():
             alt = self.bench_prog(wt, self.state / "bench_alt", "_bench_alt")
         elif (self.state / "bench_alt.py").exists():
             shutil.copy(self.state / "bench_alt.py", wt / "_bench_alt.py")
             alt = self.bench_file(wt, "_bench_alt.py")
             (wt / "_bench_alt.py").unlink(missing_ok=True)
-        extra = {}
         for b in getattr(self, "adv_benches", []):
             if self.lang.name != "python":
                 extra[b["path"].name] = self.bench_prog(wt, b["path"], "_bench_adv")
@@ -1004,9 +1144,6 @@ class SpeedRun(Run):
             shutil.copy(b["path"], wt / "_bench_adv.py")
             extra[b["path"].name] = self.bench_file(wt, "_bench_adv.py")
             (wt / "_bench_adv.py").unlink(missing_ok=True)
-        failing = set(g["orig"].get("failing", []))
-        # judged relative to the original: tests that already fail on the unchanged code do not reject a candidate
-        tests_ok = g["orig"]["ok"] or (bool(failing) and failing <= getattr(self, "base_failing", set()))
         return dict(ok=tests_ok and same, same=same, tests=tests_ok, bench=g["bench"], alt=alt, extra=extra,
                     mismatches=mismatches[:15], failing=g["orig"].get("failing", [])[:10],
                     tail=g["orig"].get("tail", "")[-1500:])
@@ -1021,6 +1158,8 @@ class SpeedRun(Run):
             cont + 
             f"Goal:\n{self.goal}\n\nCurrent speed: `{self.bench_cmd}` = {best['bench']:.4f}s"
             + (f", independent benchmark = {best['alt']:.4f}s" if best.get("alt") else "") +
+            (f"\n\nWhere the time goes in the current version (cProfile of the benchmark):\n{self.hot}"
+               if getattr(self, "hot", "") else "") +
             f"\n\nStrategy to implement now: {idea.get('name')}: {idea.get('how')}"
             + (f" (source: {idea['url']})" if idea.get("url") else "") +
             f"\n\nAlready tried in earlier rounds:\n{tried}\n\n"
@@ -1102,11 +1241,19 @@ class SpeedRun(Run):
             # update the population: the best correct non-winning result (or the dethroned leader) is the runner-up
             losers = [(self.head(wt), m) for wt, m in results
                       if m["ok"] and (winner is None or wt != winner[0]) and self.objective(m) < self.objective(base)]
+            if winner and self.objective(winner[1]) > self.objective(best) * 0.67:
+                # a close call (< 1.5x): re-time it against the current best, interleaved, before believing it
+                ci = self.confirm(best_ref, winner[0])
+                self.log("speed.confirm", ci=ci)
+                if ci and not all(hi < 1.0 for _, _, hi in ci.values()):
+                    history.append(f"(the winner of round {rnd} was within timing noise of the best: not kept)")
+                    winner = None
             if winner:
                 if best_ref != self.base:
                     losers.append((best_ref, best))
                 best_ref, best = self.head(winner[0]), winner[1]
                 self.merge(best_ref)  # merge every win at once, so a timeout never loses it
+                self.hot = self.hotspots(best_ref)
                 if len(self.adv_benches) < 3 and self.left() > self.budget * 0.25 and time.time() + 600 < deadline:
                     sess = best.get("session")
                     best = self.adversary(best_ref, best)
@@ -1137,10 +1284,18 @@ class SpeedRun(Run):
             if not queue and self.restack:
                 queue, self.restack = self.restack, []
         keep = best_ref != self.base
-        self.log("done", kept=keep, base=base["bench"], best=best["bench"], speedup=round(base["bench"] / best["bench"], 2))
+        ci = {}
+        if keep:
+            fwt = self.worktree("final", best_ref)
+            ci = self.confirm(self.base, fwt)
+            self.drop_worktree(fwt)
+        self.log("done", kept=keep, base=base["bench"], best=best["bench"], speedup=round(base["bench"] / best["bench"], 2),
+                 ci=ci)
+        ci_txt = "".join(f"\n- {w}: {1 / r:.2f}x faster (95 % interval {1 / hi:.2f}x - {1 / lo:.2f}x, interleaved re-timing)"
+                         for w, (lo, r, hi) in ci.items() if 0 < lo and r != float("inf"))
         (self.state / "report.md").write_text(
             f"# heartgold speed report\n\nGoal: {self.goal.strip()}\n\nbench: {base['bench']:.4f}s -> {best['bench']:.4f}s "
-            f"({base['bench'] / best['bench']:.1f}x); independent bench: {base.get('alt')} -> {best.get('alt')}\n\n"
+            f"({base['bench'] / best['bench']:.1f}x); independent bench: {base.get('alt')} -> {best.get('alt')}\n{ci_txt}\n\n"
             "## Attempts\n\n" + "\n".join(f"- {h}" for h in history) + "\n")
         print(f"HEARTGOLD_COST_USD={COST['usd']:.4f}")
         return keep

@@ -5,7 +5,8 @@ description: >
   wants to make code faster without changing its results ("make this faster", "optimize X", "speed up Y",
   "reduce latency/allocations in Z"), or wants an implementation built strictly to a written specification
   with evidence it is correct ("implement X to spec", "build a compliant Y", "match the RFC/spec for Z",
-  "with proof it's right"). It points the heartgold CLI at a target git repo and a goal, lets it research how
+  "with proof it's right"), or wants a reported bug fixed with a reproduction test that proves it ("fix this bug",
+  "X crashes on Y", "X returns the wrong result for Z"). It points the heartgold CLI at a target git repo and a goal, lets it research how
   the best people solve the problem, try several implementations in isolated git worktrees, and merge only the
   attempts that pass an identical-output oracle (speed goals) or spec-cited tests (correctness goals). Do not
   use it for trivial one-line edits, for repos without tests, or when the user wants a change applied without
@@ -81,12 +82,20 @@ python -m heartgold run REPO --goal "..." | --goal-file goal.md
     --test-cmd / --bench-cmd   override auto-detected test/bench commands
 ```
 
-heartgold picks its mode from the goal text:
-- **Speed mode**: triggers when the goal contains speed language (e.g. "as fast as possible", "only goal...
-  speed") AND the target repo has a `bench.py`. It builds an identical-output oracle, independent benchmarks,
-  and adversarial worst-case benchmarks before trusting any "faster" claim.
-- **Spec mode**: everything else. It researches the actual specification with verbatim-quote citations, writes
-  tests from it, builds candidates, and resolves disagreements with a spec-reading judge.
+heartgold compiles the goal into a mode with one cheap agent call (keyword fallback; force it with `--mode`):
+- **Speed mode**: make existing code faster without changing its results. No `bench.py` needed: if the repo has
+  none, heartgold writes one from real usage (tests, README, call sites) and keeps it where attempts cannot edit it.
+  It builds an identical-output oracle, independent and adversarial worst-case benchmarks, and re-times close
+  wins interleaved with a bootstrap confidence interval before trusting any "faster" claim.
+- **Bug mode**: a wrong result or crash. It writes reproduction tests that must fail on the original code, then
+  keeps a fix only if they pass and every original test still passes.
+- **Spec mode**: build or fix behaviour to a written standard. It researches the actual specification with
+  verbatim-quote citations, writes tests from it, builds candidates, and resolves disagreements with a
+  spec-reading judge.
+- **Metric mode** (`--metric-cmd` + `--holdout-cmd`): raise a score, gated on held-out data.
+
+In every mode, original tests and the harness around them (benchmark files, conftest.py, runner config) are
+restored before scoring, and a candidate must pass at least as many original tests as the unchanged code.
 
 Before running, confirm with the user: the exact goal text, the target repo path, and roughly how much budget
 (`--budget-usd`) and time (`--time-limit`) they're comfortable with — heartgold spends real `claude -p` budget
