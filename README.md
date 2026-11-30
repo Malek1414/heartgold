@@ -4,23 +4,43 @@
 
 <h1 align="center">heartgold</h1>
 
-<p align="center">Point it at a repo and a goal. It researches how the best people solve that problem, tries several
-implementations in isolated git worktrees, and keeps only the changes it can prove are better.</p>
+<p align="center"><b>Coding agents that have to prove it.</b><br>
+Point it at a repo and a goal. It researches how the best people solve that problem, races several coding agents in
+isolated git worktrees, and keeps only the changes it can prove are better.</p>
 
 <p align="center">
-  <i>"In the streets of Philly where n—— don't even get to turn old<br>
-  My heart pumping 'til it turn gold"</i><br>
-  — Meek Mill, <i>Classic Freestyle Pt. 2</i>, as heard on Knxwledge's <b>sameolemeek_</b>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-d4a017"></a>
+  <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-d4a017">
+  <img alt="9 languages" src="https://img.shields.io/badge/languages-9-d4a017">
+  <a href="https://claude.com/claude-code"><img alt="Claude Code plugin" src="https://img.shields.io/badge/Claude%20Code-plugin-d4a017"></a>
 </p>
 
-<p align="center">
-  🎧 Listen: <a href="https://knxwledge.bandcamp.com/track/sameolemeek">Bandcamp</a> ·
-  <a href="https://open.spotify.com/track/0CUJEDKDLddR0cojCVsXN1">Spotify</a> ·
-  <a href="https://genius.com/Knxwledge-sameolemeek-lyrics">Lyrics</a>
-</p>
+| | Result | Checked on unseen inputs |
+|---|---|---|
+| 🦀 Rust, prime counting | **405x faster** for $2.73 | 2,406 cases identical, 606x at an unseen size |
+| 🟨 JavaScript, LCS | **62x faster** for $0.87 | 3,004 cases identical, 80x on a new input distribution |
+| 🐹 Go, SemVer 2.0.0 | **built from an empty stub** for $1.17 | passes 153 hidden checks |
+| 🐍 Python, speed suite | **beats a plain `claude -p` prompt** on every fixture average | hidden benchmarks, sandboxed |
 
-<p align="center">The name and the golden heart come from this track: a heart that keeps pumping until it turns gold.
-heartgold does the same to a codebase: it keeps beating, round after round, until the code is gold.</p>
+Wrong-but-fast code is never kept: every candidate must return exactly what the original returned, pass every
+original test, and win on benchmarks it never saw.
+
+## Quick start
+
+In Claude Code:
+
+```
+/plugin marketplace add Malek1414/heartgold
+/plugin install heartgold@heartgold
+/heartgold . --goal "Make parse_rows as fast as possible without changing its results"
+```
+
+Or from the command line (Python 3.11+, no third-party dependencies, needs the `claude` CLI):
+
+```bash
+git clone https://github.com/Malek1414/heartgold && cd heartgold
+python -m heartgold run path/to/repo --goal "Make lcs_length as fast as possible without changing its results"
+```
 
 ---
 
@@ -192,6 +212,20 @@ Research prototype. Results on real code, each checked independently afterwards:
   across three candidates, and the result passes 153 hidden checks. Cost $1.17.
 
 Logs of every run are in `bench/results/`. The git log explains what each version changed and why.
+
+## Why "heartgold"
+
+<p>
+  <i>"In the streets of Philly where n—— don't even get to turn old<br>
+  My heart pumping 'til it turn gold"</i><br>
+  — Meek Mill, <i>Classic Freestyle Pt. 2</i>, as heard on Knxwledge's <b>sameolemeek_</b>
+  (<a href="https://knxwledge.bandcamp.com/track/sameolemeek">Bandcamp</a> ·
+  <a href="https://open.spotify.com/track/0CUJEDKDLddR0cojCVsXN1">Spotify</a> ·
+  <a href="https://genius.com/Knxwledge-sameolemeek-lyrics">Lyrics</a>)
+</p>
+
+The name and the golden heart come from this track: a heart that keeps pumping until it turns gold. heartgold does
+the same to a codebase: it keeps beating, round after round, until the code is gold.
 
 ## License and attribution
 
