@@ -27,6 +27,50 @@ STYLES = [
 ]
 
 
+DEP_DIRS = ("node_modules", ".venv", "venv")
+
+
+def link_deps(repo, wt, max_depth=4):
+    """A fresh worktree has the tracked files only. Installed dependencies (node_modules, a venv) are
+    git-ignored, so without them tests and probes cannot even import the code and every attempt fails.
+    Link each one from the repo into the worktree at the same place, and keep the links out of git."""
+    repo, wt = pathlib.Path(repo), pathlib.Path(wt)
+    found = []
+
+    def walk(d, depth):
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            return
+        for e in entries:
+            if not e.is_dir() or e.is_symlink():
+                continue
+            if e.name in DEP_DIRS:
+                found.append(e.relative_to(repo))
+            elif depth < max_depth and e.name not in SKIP_DIRS and not e.name.startswith("."):
+                walk(e, depth + 1)
+
+    walk(repo, 0)
+    if not found:
+        return []
+    code, common = sh("git rev-parse --git-common-dir", repo)
+    excl = (repo / common.strip()) / "info" / "exclude" if code == 0 else None
+    linked = []
+    for rel in found:
+        dest = wt / rel
+        if dest.exists() or dest.is_symlink() or not dest.parent.is_dir():
+            continue
+        dest.symlink_to(repo / rel, target_is_directory=True)
+        linked.append(rel)
+        if excl is not None:
+            excl.parent.mkdir(parents=True, exist_ok=True)
+            cur = excl.read_text() if excl.exists() else ""
+            line = f"/{rel.as_posix()}\n"
+            if line not in cur:
+                excl.write_text(cur + ("" if not cur or cur.endswith("\n") else "\n") + line)
+    return linked
+
+
 def stage_baseline(repo, exts, max_bytes=1_000_000):
     """Stage what the attempts need to see, and nothing else from the user's working tree: changes to
     tracked files, plus untracked source files of the run's language (small, not inside a nested repo
@@ -219,6 +263,7 @@ class Run:
         path = pathlib.Path(tempfile.mkdtemp(prefix=f"rf-{name}-"))
         shutil.rmtree(path)
         sh(f"git worktree add -q --detach {shlex.quote(str(path))} {ref or self.base}", self.repo)
+        link_deps(self.repo, path)
         return path
 
     def drop_worktree(self, wt):
