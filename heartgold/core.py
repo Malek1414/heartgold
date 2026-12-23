@@ -27,6 +27,30 @@ STYLES = [
 ]
 
 
+def stage_baseline(repo, exts, max_bytes=1_000_000):
+    """Stage what the attempts need to see, and nothing else from the user's working tree: changes to
+    tracked files, plus untracked source files of the run's language (small, not inside a nested repo
+    or a worktree). Never images, build output, or other untracked folders the user keeps around."""
+    sh("git add -u", repo)
+    code, out = sh("git ls-files --others --exclude-standard -z", repo)
+    picked = []
+    for rel in out.split("\0"):
+        if not rel:
+            continue
+        p = pathlib.Path(repo) / rel
+        parts = pathlib.PurePosixPath(rel).parts
+        if p.suffix not in exts or not p.is_file() or p.stat().st_size > max_bytes:
+            continue
+        if any(x in (".claude", "node_modules", ".git") for x in parts[:-1]):
+            continue
+        if any((pathlib.Path(repo, *parts[:i]) / ".git").exists() for i in range(1, len(parts))):
+            continue
+        picked.append(rel)
+    for i in range(0, len(picked), 200):
+        sh("git add -- " + " ".join(map(shlex.quote, picked[i:i + 200])), repo)
+    return picked
+
+
 def sh(cmd, cwd, timeout=600):
     try:
         p = subprocess.run(cmd, cwd=cwd, shell=True, capture_output=True, text=True, timeout=timeout)
@@ -130,7 +154,8 @@ class Run:
         excl = gitdir / "info" / "exclude"
         cur = excl.read_text() if excl.exists() else ""
         excl.write_text(cur + "".join(f"{x}\n" for x in ("__pycache__/", "*.pyc", ".heartgold/", ".pytest_cache/") if x not in cur))
-        sh("git add -A && git -c user.email=rf@rf -c user.name=heartgold commit -qm 'heartgold: baseline' --allow-empty", self.repo)
+        stage_baseline(self.repo, self.lang.exts)
+        sh("git -c user.email=rf@rf -c user.name=heartgold commit -qm 'heartgold: baseline' --allow-empty", self.repo)
         self.base = sh("git rev-parse HEAD", self.repo)[1].strip()
         self.log("map", lang=self.lang.name, test_cmd=self.test_cmd, bench_cmd=self.bench_cmd, files=len(files), orig_tests=self.orig_tests)
 
