@@ -115,6 +115,7 @@ class Run:
         self.spec_dir = self.state / "spec"
         self.ledger = self.state / "ledger.jsonl"
         self.test_cmd, self.bench_cmd = test_cmd, bench_cmd
+        self.test_cmd_given = test_cmd is not None
         self.t0 = time.time()
         self.time_limit = time_limit
         self.fix_stalled = False
@@ -202,6 +203,20 @@ class Run:
         sh("git -c user.email=rf@rf -c user.name=heartgold commit -qm 'heartgold: baseline' --allow-empty", self.repo)
         self.base = sh("git rev-parse HEAD", self.repo)[1].strip()
         self.log("map", lang=self.lang.name, test_cmd=self.test_cmd, bench_cmd=self.bench_cmd, files=len(files), orig_tests=self.orig_tests)
+        if not self.has_tests:
+            self.log("no_tests", why="no test files recognised and no --test-cmd given: nothing will be checked by tests")
+
+    @property
+    def has_tests(self):
+        """Something to run before a change is kept: recognised test files, or the command the user gave (which may
+        be a script this language's naming rules do not recognise - it must never be skipped silently)."""
+        return bool(self.orig_tests) or self.test_cmd_given
+
+    def run_orig_tests(self, cwd):
+        return self.tests(cwd, cmd=self.lang.run_orig(self.orig_tests) if self.orig_tests else self.test_cmd)
+
+    def tests_label(self, ok):
+        return "none (no tests ran)" if not self.has_tests else "pass" if ok else "FAIL"
 
     # ---------- measuring
     def tests(self, cwd, path="", cmd=None):
@@ -237,7 +252,7 @@ class Run:
         if keep:
             sh(f"git checkout {self.base} -- " + " ".join(map(shlex.quote, keep)), wt)
         empty = dict(ok=True, passed=0, failed=0, failing=[], tail="")
-        orig = self.tests(wt, cmd=self.lang.run_orig(self.orig_tests)) if self.orig_tests else empty
+        orig = self.run_orig_tests(wt) if self.has_tests else empty
         if self.base_passed is None:
             self.base_passed = orig["passed"]  # the first gate is always the unchanged repo
         elif orig["passed"] < self.base_passed:
@@ -580,7 +595,7 @@ class Run:
     def report(self, reqs, base, g, keep):
         lines = [f"# heartgold report - {datetime.datetime.now():%Y-%m-%d %H:%M}", "", f"Goal: {self.goal.strip()}", "",
                  f"Result: {'merged' if keep else 'NOT merged'} - cost ${COST['usd']:.2f}", "",
-                 f"- original tests: {'pass' if g['orig']['ok'] else 'FAIL'}",
+                 f"- original tests: {self.tests_label(g['orig']['ok'])}",
                  f"- spec tests passed: {g['spec']['passed']} - differential tests passed: {g['diff']['passed']}",
                  f"- bench: {base['bench']} -> {g['bench']}", "", "## Specification sources", ""]
         if self.spec_dir.exists():
@@ -634,6 +649,11 @@ def same_output(expected, got, rel=1e-9, abs_=1e-12):
     return close(a, b)
 
 
+def usable_time(t):
+    """A benchmark result that can be compared: a positive, finite number of seconds."""
+    return t is not None and 0 < t < float("inf")
+
+
 def ideas_of(reply):
     """Ideas from an agent reply, whether it sent {"ideas": [...]} or a bare list."""
     data = extract_json(reply, {})
@@ -669,31 +689,40 @@ class SpeedRun(Run):
                  "with the repository root as the working directory, so start it with "
                  "`import os, sys; sys.path.insert(0, os.getcwd())` before importing the code." if py else
                  f"Write it to {slot[0]} in this repository; it runs as `{slot[1]}`.")
-        claude(
+        ask = (
             f"Goal:\n{self.goal}\n\nThis repository has no benchmark. Write one for the code the goal is about. {where}\n"
             "Build its workload from how the code is REALLY used: inputs like the ones in the tests, the README and the "
             "call sites, at the sizes real callers use, covering the whole range of every parameter (small and "
             "large), with fixed random seeds. Time only the calls to the code (time.perf_counter or the language's "
             "monotonic clock), repeat so the whole run takes about 0.5-2 s on the CURRENT code, and print ONLY the "
-            "total seconds as a plain number on the last line. Do not change any other file. Run it once to check.",
-            str(wt), self.model, self.slice(0.05))
-        if not py and (wt / slot[0]).exists():
-            shutil.copy(wt / slot[0], stored)
-        self.drop_worktree(wt)
-        if not stored.exists():
-            self.log("speed.no_bench", detail="the benchmark writer produced no file")
-            return
-        self.bench_src = str(stored)
+            "total seconds as a plain number on the last line. Do not change any other file. Run it once to check.")
         if py:
-            self.bench_cmd = f"{sys.executable} {shlex.quote(str(stored))}"
+            cmd = f"{sys.executable} {shlex.quote(str(stored))}"
         else:
-            rel, cmd = slot
-            self.bench_cmd = (f"mkdir -p {shlex.quote(str(pathlib.Path(rel).parent))} && cp {shlex.quote(str(stored))} "
-                              f"{shlex.quote(rel)} && {cmd}; s=$?; rm -f {shlex.quote(rel)}; exit $s")
-        t = self.bench(self.repo)
-        self.log("speed.auto_bench", cmd=self.bench_cmd, seconds=t)
-        if t is None or t == float("inf"):
-            self.bench_cmd = None
+            rel, run = slot
+            cmd = (f"mkdir -p {shlex.quote(str(pathlib.Path(rel).parent))} && cp {shlex.quote(str(stored))} "
+                   f"{shlex.quote(rel)} && {run}; s=$?; rm -f {shlex.quote(rel)}; exit $s")
+        prompt = ask
+        for attempt in range(2):  # a written benchmark can be broken: one repair, with its own error, then give up
+            claude(prompt, str(wt), self.model, self.slice(0.05))
+            if not py and (wt / slot[0]).exists():
+                shutil.copy(wt / slot[0], stored)
+            if not stored.exists():
+                out = "(no benchmark file was written)"
+            else:
+                self.bench_cmd = cmd
+                t = self.bench(self.repo)
+                self.log("speed.auto_bench", cmd=cmd, seconds=t)
+                if usable_time(t):
+                    self.bench_src = str(stored)
+                    break
+                self.bench_cmd = None
+                out = sh(cmd, self.repo, 120)[1][-2000:]
+            prompt = (f"{ask}\n\nAn earlier version of this benchmark did not print a usable time. Fix it. Its output "
+                      f"when run from the repository root:\n{out}")
+        else:
+            self.log("speed.no_bench", detail=out[-500:])
+        self.drop_worktree(wt)
 
     def focus_code(self, limit=24000):
         """Real repos are too big to show whole: profile the benchmark and show the agents only the files where
@@ -1263,13 +1292,23 @@ class SpeedRun(Run):
 
     def run(self):
         self.detect()
+        t = self.bench(self.repo)
+        if not usable_time(t):
+            # without a baseline time nothing can be called faster: stop before paying for ideas and attempts
+            why = (f"the benchmark `{self.bench_cmd}` gave no usable time" if self.bench_cmd else
+                   "there is no working benchmark; give one with --bench-cmd")
+            (self.state / "report.md").write_text(f"# heartgold speed report\n\nGoal: {self.goal.strip()}\n\n"
+                                                  f"Result: NOT merged - stopped, {why}\n")
+            self.log("speed.stopped", why=why)
+            print(f"HEARTGOLD_COST_USD={COST['usd']:.4f}")
+            return False
         self.expected, base_alt = self.oracle()
         base = self.measure(self.repo, self.expected)
         if not base["tests"]:
             self.base_failing = set(base.get("failing", []))
             self.log("speed.baseline_tests_fail", failing=sorted(self.base_failing)[:10], tail=(base.get("tail") or "")[-300:])
         base["alt"] = base_alt or base["alt"]
-        self.log("speed.baseline", bench=base["bench"], alt=base["alt"], tests_ok=base["tests"])
+        self.log("speed.baseline", bench=base["bench"], alt=base["alt"], tests=self.tests_label(base["tests"]))
         ideas = self.ideas() or [{"name": "best algorithm", "how": "use the asymptotically fastest approach"}]
         best, best_ref, history, queue = base, self.base, [], list(ideas)
         # population of two lineages: a second-best line keeps a different approach alive, so an early pick of a
@@ -1305,7 +1344,7 @@ class SpeedRun(Run):
                                              how=idea.get("how", "") + " (retry ON TOP of the current best version; "
                                              "it was correct but not faster on the older base)"))
                 history.append(f"{idea.get('name')}: {'kept' if faster else 'rejected'} "
-                               f"(bench {m['bench']:.4f}, identical={m['same']}, tests={m['tests']})")
+                               f"(bench {m['bench']:.4f}, identical={m['same']}, tests={self.tests_label(m['tests'])})")
                 if faster and (winner is None or self.objective(m) < self.objective(winner[1])):
                     winner = (wt, m)
             # update the population: the best correct non-winning result (or the dethroned leader) is the runner-up

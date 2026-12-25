@@ -76,7 +76,7 @@ class MetricRun(Run):
         with _MEASURE:  # one at a time: the evaluation is CPU-bound
             if self.protect or self.orig_tests:
                 sh(f"git checkout {self.base} -- " + " ".join(map(shlex.quote, self.protect + self.orig_tests)), wt)
-            t = self.tests(wt, " ".join(map(shlex.quote, self.orig_tests))) if self.orig_tests else dict(ok=True, failing=[], tail="")
+            t = self.run_orig_tests(wt) if self.has_tests else dict(ok=True, failing=[], tail="")
             tune = self.score(wt)
             return dict(tests=t["ok"], failing=t.get("failing", []), tail=t.get("tail", ""), tune=tune, obj=self.objective(tune))
 
