@@ -168,9 +168,8 @@ class Run:
                     root_bench = "bench.py"
                     self.bench_cmd = f"{sys.executable} bench.py"
         exts = set(self.lang.exts) | {".md", ".toml", ".json", ".yaml", ".yml", ".txt", ".cfg", ".mod", ".xml", ".gradle", ".cmake"}
-        files = [p for p in sorted(self.repo.rglob("*")) if p.is_file()
-                 and not (set(p.relative_to(self.repo).parts) & SKIP_DIRS)
-                 and (p.suffix in exts or p.name in ("CMakeLists.txt", "Gemfile", "Package.swift"))]
+        tree = sorted(L.walk_files(self.repo, SKIP_DIRS))
+        files = [p for p in tree if p.suffix in exts or p.name in ("CMakeLists.txt", "Gemfile", "Package.swift")]
         rel = [str(p.relative_to(self.repo)) for p in files]
         ours = {self.spec_test, self.diff_test, self.adv_test}
         # only the main language's tests: a mixed repo also has e.g. viewer/tests/*.test.ts, which pytest cannot run
@@ -179,8 +178,7 @@ class Run:
                            and r not in self.lang.bench_files]
         # the harness around the tests and benchmarks: restored before every score, like the tests themselves, so a
         # candidate cannot skip tests (conftest, runner config) or make a benchmark do less work
-        every = [str(q.relative_to(self.repo)) for q in self.repo.rglob("*")
-                 if q.is_file() and not (set(q.relative_to(self.repo).parts) & SKIP_DIRS)]
+        every = [str(q.relative_to(self.repo)) for q in tree]
         self.harness = sorted(set(r for r in every if r in self.lang.bench_files or HARNESS.search(r))
                               | ({root_bench} if root_bench else set()))
         self.bench_src = root_bench or next((b for b in self.lang.bench_files if (self.repo / b).exists()), "the benchmark")

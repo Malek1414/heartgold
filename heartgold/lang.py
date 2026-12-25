@@ -14,7 +14,7 @@ type. heartgold records it against the original code and compares every candidat
 """
 from __future__ import annotations
 
-import json, pathlib, re, shlex, sys
+import json, os, pathlib, re, shlex, sys
 from dataclasses import dataclass, field
 
 KINDS = ("spec", "diff", "adv")
@@ -166,17 +166,27 @@ LANGS: dict[str, Lang] = {
 }
 
 
+def walk_files(repo, skip):
+    """Every file under repo with no folder or file on its path named in `skip`. Skipped folders are not entered:
+    rglob("*") lists all of node_modules and the venvs first, tens of thousands of files, only to drop them."""
+    for folder, dirs, names in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for name in names:
+            p = pathlib.Path(folder, name)
+            if name not in skip and p.is_file():
+                yield p
+
+
 def detect(repo: pathlib.Path) -> Lang:
     """The repo's main language: root markers first, then the most common source extension."""
     repo = pathlib.Path(repo)
     present = [l for l in LANGS.values() if any(list(repo.glob(m)) for m in l.markers)]
     skip = {".git", "node_modules", ".venv", "venv", "target", "build", "dist", "vendor", ".heartgold"}
     counts: dict[str, int] = {}
-    for p in repo.rglob("*"):
-        if p.is_file() and not (set(p.relative_to(repo).parts) & skip):
-            for l in LANGS.values():
-                if p.suffix in l.exts:
-                    counts[l.name] = counts.get(l.name, 0) + 1
+    for p in walk_files(repo, skip):
+        for l in LANGS.values():
+            if p.suffix in l.exts:
+                counts[l.name] = counts.get(l.name, 0) + 1
     pool = present or [LANGS[n] for n in counts]
     if not pool:
         return LANGS["python"]

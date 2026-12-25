@@ -40,15 +40,15 @@ def main():
         sys.exit(0 if ok else 1)
     from .bug import BugRun
     from .goal import compile_goal, keyword_mode
-    from .lang import detect
+    from .lang import detect, walk_files
     repo = pathlib.Path(a.repo).resolve()
     lang = detect(repo)
     has_bench = bool(a.bench_cmd) or any((repo / b).exists() for b in lang.bench_files)
     if a.mode:
         route = {"mode": a.mode, "target": None, "why": "--mode"}
     else:
-        files = [p for p in sorted(repo.rglob("*")) if p.is_file() and p.suffix in lang.exts
-                 and not {".git", "node_modules", ".venv", "venv", "target", ".heartgold"} & set(p.relative_to(repo).parts)]
+        files = [p for p in sorted(walk_files(repo, {".git", "node_modules", ".venv", "venv", "target", ".heartgold"}))
+                 if p.suffix in lang.exts]
         excerpt = "\n".join(f"--- {p.relative_to(repo)}\n{p.read_text(errors='replace')[:3000]}" for p in files[:12])
         route = compile_goal(goal, excerpt, str(repo), a.model, min(0.1, a.budget_usd * 0.03))
     print(f"[heartgold] mode={route['mode']} target={route.get('target')} bench={'yes' if has_bench else 'auto'} "
